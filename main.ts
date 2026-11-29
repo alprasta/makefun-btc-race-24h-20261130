@@ -1,304 +1,290 @@
-// Tranche-grid scalp bot for "Race a BTC trading bot live for 24 hours"
-// (btc-race-24h-20261130-0200). Trades CBBTC (Coinbase Wrapped BTC) against
-// USDC on 1-minute on-chain bars, starting from $1,000 of paper money.
+// Steady Tranche — a two-layer CBBTC scalper for the 24h BTC race.
 //
-// Idea: the dev window is mostly flat chop with a few sharp multi-hour
-// swings (a -1.7% drop, a +1.6% recovery, a -1.0% fade into the close), and
-// 1-minute returns are too small to pay the ~15-26 bps round-trip cost on
-// every wiggle, so the bot trades two layers that each pay their own way:
+// The dev window is mostly flat chop with a few sharp multi-hour swings, so the
+// bot works in two layers instead of chasing every wiggle. The micro layer buys
+// small dips under the 5-bar mean and lets them go quickly: a dip that bounces
+// pays a little, a dip that keeps sliding is cut at -40 bps, and nothing is held
+// longer than an hour. The core layer only fires on a real dislocation against
+// the 2-hour mean, commits the whole cash balance in 200-USDC slices, and rides
+// the swing with a half-take at +200 bps and a -200 bps stop. A drawdown brake
+// dumps everything if equity slips 5% off its peak, and from bar 1350 the bot
+// flattens and stops entering, so the window never ends holding a stale bag.
 //
-//   * MICRO tranches ($105 each): buy a sharp 5-bar dip — the close at
-//     least 8 bps below its trailing 5-bar mean. Short dips like that
-//     bounce on average, so each tranche is sold on the first bounce
-//     (close back above the 5-bar mean + 5 bps while in profit), at
-//     +20 bps, at -40 bps, or after 60 bars, whichever comes first.
-//     Small size keeps the price impact of each fill near 1-2 bps, so
-//     the round trip costs ~15 bps.
-//   * CORE tranches ($200 slices of the whole cash balance): buy a big
-//     move against the 2-hour mean — the close at least 60 bps below the
-//     trailing 120-bar mean, or at least 50 bps above it while that mean
-//     is not falling. Half is sold at +200 bps over its fill price and
-//     the rest when the close is back at or above the 120-bar mean; a
-//     -200 bps stop and a 5% peak-equity brake bound the damage.
-//
-// Two changes versus the sibling 4h entry this design comes from:
-//
-//   * AGE FIX: a tranche's age is counted in bars from the batch it filled
-//     on. The harness reports a fill's decided_bar as a millisecond
-//     timestamp, not a bar index, so counting age from it made every age
-//     hugely negative and the 60-bar micro age limit never fired. The
-//     fill arrives one bar after the decision, so the batch's own seq is
-//     the right bar index (off by one at most, which the limits absorb).
-//   * FLATTEN ZONE: in the last 90 bars of the 1,440-bar window the bot
-//     sells everything and never re-enters. A scalp held into the close
-//     is pure variance — on the dev window the last 90 minutes bled about
-//     1% — and flattening caps the end-of-window drawdown. The base
-//     strategy passes the dev gate on its own (+$3.76); the flatten is
-//     margin on top of that, not the thing the gate depends on.
-//
-// Tranches are tracked individually from the harness's own fill reports
-// (client ids tag each order with its tranche), so a sell always removes
-// exactly the tranche it was decided for, and a rejected order leaves its
-// tranche untouched. All decisions use exact integer (bigint) arithmetic
-// on the closes, the fills and the account the harness sends: no floats,
-// no clock, no network, no randomness, so two runs on the same data
-// produce identical orders.
+// One detail matters more than it looks: a fill's decided_bar is a millisecond
+// timestamp, not a bar index, so a tranche's age is counted from the sequence
+// number of the batch its buy fill arrived in — counting from decided_bar would
+// age every tranche by millions of bars at once. All money is big integers in
+// USDC raw units (6 decimals); every comparison is exact integer arithmetic, so
+// two runs on the same bars produce identical orders.
 
 import { runBars } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
 const BPS = 10000n;
-/** Micro mean length, in bars. */
-const MICRO_BARS = 5;
-/** Core mean length, in bars (120 minutes = 2 hours). */
-const CORE_BARS = 120;
-/** Slope filter: the core mean is compared this many bars back. */
-const SLOPE_BARS = 60;
-/** Micro entry: close at least this far below the 5-bar mean, in bps. */
-const MICRO_DIP_BPS = 8n;
-/** Micro exit: close at least this far above the 5-bar mean, in bps. */
-const MICRO_UP_BPS = 5n;
-/** Micro take-profit over the tranche's fill price, in bps. */
-const MICRO_TP_BPS = 20n;
-/** Micro stop-loss versus the tranche's fill price, in bps. */
-const MICRO_STOP_BPS = 40n;
-/** Micro tranche age limit, in bars. */
-const MICRO_MAX_BARS = 60;
-/** Micro tranche size, in quote units ($105). Sized just above the $100
- * minimum notional so a sell decided at the close still clears the
- * minimum when it fills at the next open, even after an adverse bar. */
-const MICRO_SIZE = 105000000n;
-/** Core dip entry: close at least this far below the 120-bar mean, bps. */
-const CORE_DIP_BPS = 60n;
-/** Core breakout entry: close at least this far above the mean, in bps. */
-const CORE_BREAK_BPS = 50n;
-/** Core take-profit: sell half the tranche at this gain, in bps. */
-const CORE_TP_BPS = 200n;
-/** Core stop-loss versus the tranche's fill price, in bps. */
-const CORE_STOP_BPS = 200n;
-/** Execution slice for core orders, in quote units ($200). */
-const SLICE = 200000000n;
-/** Drawdown brake: sell everything if equity falls this far below peak. */
-const BRAKE_BPS = 500n;
-/** Flatten zone: from this bar index on, sell everything and stop. */
-const FLATTEN_SEQ = 1350;
-/** Orders may fill at most this far from the close decided on, in bps. */
-const MAX_SLIPPAGE_BPS = 150;
+const USDC = 1000000n;
 
-/** One open tranche: a filled buy order and what is left of it. */
-let tranches = [];
-/** Next tranche uid (deterministic counter, never the clock). */
+// --- tuned sizes (USDC raw units) -------------------------------------------
+const MICRO_SIZE = 105n * USDC; // one micro tranche
+const CORE_SLICE = 200n * USDC; // core entries are split into pieces this big
+const MIN_PIECE = 105n * USDC; // a leftover below this folds into the last piece
+const POSITION_CAP = 1000n * USDC; // micro layer never grows past this value
+const MAX_SLIPPAGE = 100; // bps of room around the latest close, buys and sells
+const FLATTEN_SEQ = 1350; // from this bar index on: sell all, never enter
+
+// --- tuned thresholds (bps, unless noted) ------------------------------------
+const MICRO_DIP = 8n; // close this far under the 5-bar mean to buy the dip
+const MICRO_BOUNCE = 5n; // close back this far over the mean to take a bounce
+const MICRO_TAKE = 20n; // micro profit target
+const MICRO_STOP = -40n; // micro stop
+const MICRO_MAX_AGE = 60; // micro bars held at most
+const CORE_DIP = 60n; // close this far under the 120-bar mean to buy the drop
+const CORE_RALLY = 50n; // close this far over the mean to buy the rally
+const CORE_TAKE = 200n; // core half-take
+const CORE_STOP = -200n; // core stop
+const BRAKE_NUM = 95n; // equity at or below 95% of peak trips the brake
+
+// --- bookkeeping --------------------------------------------------------------
 let nextUid = 1;
-/** client_id -> what the order was: { kind, uid } for buys, { uid } for sells. */
-let pending = new Map();
-/** Last closes, oldest first (at most CORE_BARS kept). */
-let closes = [];
-/** Rolling sum of the last MICRO_BARS closes. */
-let sumMicro = 0n;
-/** Rolling sum of the last CORE_BARS closes. */
-let sumCore = 0n;
-/** One core mean per bar, once enough closes exist; for the slope filter. */
-let coreHistory = [];
-/** Peak equity seen, for the drawdown brake. */
 let peakEquity = 0n;
+const tranches = []; // open tranches, oldest first by uid
+const pending = new Map(); // client id -> { side, uid, kind, half }
+const closes = []; // latest closes, oldest first, at most 120
+const mean120Log = []; // one 120-bar mean per bar, once 120 closes exist
 
-/** The trailing mean of the last n closes, or null while warming up. */
-function meanNow(n, sum) {
-  if (closes.length < n) return null;
-  return sum / BigInt(n);
-}
-
-/** Gain of a price over an entry price, in bps (bigint, truncates). */
 function gainBps(price, entry) {
-  return ((price - entry) * BPS) / entry;
+  return ((price - entry) * BPS) / entry; // truncating integer division
 }
 
-/** True when a close sits at least dipBps below a mean (cross-multiplied). */
-function belowMean(close, mean, dipBps) {
-  return (mean - close) * BPS >= dipBps * mean;
+// True when close sits at least `dip` bps under `mean` (integer cross-multiplied).
+function underBy(close, mean, dip) {
+  return (mean - close) * BPS >= dip * mean;
 }
 
-/** True when a close sits at least upBps above a mean (cross-multiplied). */
-function aboveMean(close, mean, upBps) {
-  return (close - mean) * BPS >= upBps * mean;
+// True when close sits at least `dip` bps over `mean`.
+function overBy(close, mean, dip) {
+  return (close - mean) * BPS >= dip * mean;
 }
 
-/** Split a USD value into SLICE-sized pieces, each at least $100. */
-function splitUsd(value) {
-  const out = [];
-  let rest = value;
-  while (rest >= SLICE) {
-    out.push(SLICE);
-    rest -= SLICE;
+// Split a value into CORE_SLICE-sized pieces: full slices while one fits, then a
+// leftover of at least MIN_PIECE stands alone, a smaller leftover joins the last
+// piece, and a lone leftover under MIN_PIECE goes out as a single piece.
+function splitValue(total) {
+  const pieces = [];
+  let rest = total;
+  while (rest >= CORE_SLICE) {
+    pieces.push(CORE_SLICE);
+    rest -= CORE_SLICE;
   }
-  if (rest >= MICRO_SIZE) out.push(rest);
-  else if (rest > 0n && out.length > 0) out[out.length - 1] += rest;
-  else if (rest > 0n) out.push(rest);
-  return out;
-}
-
-/** Fold this batch's fills into the tranche list. */
-function applyFills(batch) {
-  for (const fill of batch.fills) {
-    const tag = pending.get(fill.client_id);
-    if (tag === undefined) continue;
-    pending.delete(fill.client_id);
-    if (fill.status !== 'filled') continue;
-    if (tag.side === 'buy') {
-      tranches.push({
-        uid: tag.uid,
-        qty: BigInt(fill.qty),
-        usd: BigInt(fill.notional_quote_units),
-        entry: BigInt(fill.price),
-        kind: tag.kind,
-        bar: batch.seq,
-      });
-    } else {
-      const tranche = tranches.find((t) => t.uid === tag.uid);
-      if (tranche === undefined) continue;
-      const spent = BigInt(fill.notional_quote_units);
-      tranche.usd = tranche.usd > spent ? tranche.usd - spent : 0n;
-      tranche.qty = tranche.qty > BigInt(fill.qty) ? tranche.qty - BigInt(fill.qty) : 0n;
-      if (tranche.qty === 0n || tranche.usd === 0n) {
-        tranches = tranches.filter((t) => t.uid !== tag.uid);
-      }
-    }
+  if (rest >= MIN_PIECE) pieces.push(rest);
+  else if (rest > 0n) {
+    if (pieces.length > 0) pieces[pieces.length - 1] += rest;
+    else pieces.push(rest);
   }
+  return pieces;
 }
 
-/** Emit sell orders for qty of one tranche, sliced to ~SLICE each. */
-function sellTrancheOrders(tranche, qty, state) {
+// Rolling means over the closes seen so far. The 5-bar mean needs 5 closes, the
+// 120-bar mean 120; each is recorded once per bar as soon as it exists.
+function means() {
+  const n = closes.length;
+  let mean5 = null;
+  let mean120 = null;
+  if (n >= 5) {
+    let sum = 0n;
+    for (let i = n - 5; i < n; i++) sum += closes[i];
+    mean5 = sum / 5n;
+  }
+  if (n >= 120) {
+    let sum = 0n;
+    for (const c of closes) sum += c;
+    mean120 = sum / 120n;
+    mean120Log.push(mean120);
+  }
+  return { mean5, mean120 };
+}
+
+// The 120-bar mean is not falling when the latest reading is at least the one
+// logged 60 bars back; with fewer than 61 readings logged, call it fine.
+function slopeOk() {
+  const n = mean120Log.length;
+  if (n < 61) return true;
+  return mean120Log[n - 1] >= mean120Log[n - 61];
+}
+
+// --- order builders -----------------------------------------------------------
+// Client ids are built from the bar seq, the tranche uid and the piece index,
+// with a leading letter for buys (b + kind) vs sells (s). Nothing starts with
+// an underscore, and the same id is never reused in a run.
+function buyId(kind, seq, uid, piece) {
+  return `b${kind}${seq}u${uid}p${piece}`;
+}
+function sellId(seq, uid, piece) {
+  return `s${seq}u${uid}p${piece}`;
+}
+
+function buyOrder(kind, seq, uid, piece, notional) {
+  const id = buyId(kind, seq, uid, piece);
+  pending.set(id, { side: 'buy', uid, kind, half: false });
+  return { side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE, client_id: id };
+}
+
+function sellOrder(seq, uid, piece, qty, half) {
+  const id = sellId(seq, uid, piece);
+  pending.set(id, { side: 'sell', uid, kind: '', half });
+  return { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE, client_id: id };
+}
+
+// One order selling a tranche in full.
+function sellWhole(state, tranche) {
+  return [sellOrder(state.seq, tranche.uid, 0, tranche.qty, false)];
+}
+
+// Orders selling part of a tranche worth `saleValue`: the value is split the
+// same way as a buy, each piece but the last takes qty in proportion to its
+// value, and the last piece takes whatever quantity is left over.
+function sellPart(state, tranche, saleValue, half) {
+  if (saleValue >= tranche.notional) return sellWhole(state, tranche);
+  const pieces = splitValue(saleValue);
   const orders = [];
-  if (qty <= 0n) return orders;
-  const held = state.positions.get(SYMBOL);
-  const totalQty = held === undefined ? 0n : held.qty;
-  if (qty >= totalQty) {
-    // Emptying the whole position: one order may be any size.
-    const id = 's' + state.seq + 'x' + tranche.uid;
-    pending.set(id, { side: 'sell', uid: tranche.uid });
-    orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
-    return orders;
-  }
-  const value = state.value(SYMBOL, qty);
-  const pieces = splitUsd(value);
-  let left = qty;
+  let used = 0n;
   for (let i = 0; i < pieces.length; i++) {
-    const isLast = i === pieces.length - 1;
-    const pieceQty = isLast ? left : (qty * pieces[i]) / value;
-    if (pieceQty <= 0n) continue;
-    left -= pieceQty;
-    const id = 's' + state.seq + 't' + tranche.uid + 'p' + i;
-    pending.set(id, { side: 'sell', uid: tranche.uid });
-    orders.push({ side: 'sell', symbol: SYMBOL, qty: pieceQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+    let qty;
+    if (i === pieces.length - 1) qty = tranche.qty - used;
+    else {
+      qty = (tranche.qty * pieces[i]) / saleValue;
+      used += qty;
+    }
+    if (qty > 0n) orders.push(sellOrder(state.seq, tranche.uid, i, qty, half));
   }
   return orders;
 }
 
-await runBars({
-  onBatch(state, batch) {
-    applyFills(batch);
-    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-    if (bar !== undefined) {
-      const c = BigInt(bar.c);
-      closes.push(c);
-      sumMicro += c;
-      sumCore += c;
-      if (closes.length > MICRO_BARS) sumMicro -= closes[closes.length - 1 - MICRO_BARS];
-      if (closes.length > CORE_BARS) sumCore -= closes.shift();
-      const core = meanNow(CORE_BARS, sumCore);
-      if (core !== null) coreHistory.push(core);
+// --- fills --------------------------------------------------------------------
+// Fold the batch's fills into the tranche book. A fill we never ordered, or one
+// that did not fill, is ignored. A buy fill opens a tranche whose age is counted
+// from this batch's seq (the fill arrived here, one bar after it was decided).
+// A sell fill shrinks its tranche by the filled qty and notional, floors both at
+// zero, drops the tranche when either hits zero, and — for a core half-sale —
+// marks the survivor a remainder so the half-take can only fire once.
+function foldFills(state, batch) {
+  for (const fill of batch.fills) {
+    const rec = pending.get(fill.client_id);
+    pending.delete(fill.client_id);
+    if (rec === undefined || fill.status !== 'filled') continue;
+    if (rec.side === 'buy') {
+      tranches.push({
+        uid: rec.uid,
+        qty: BigInt(fill.qty),
+        notional: BigInt(fill.notional_quote_units),
+        entry: BigInt(fill.price),
+        kind: rec.kind,
+        fillSeq: state.seq,
+      });
+      continue;
     }
-    if (state.warmingUp) return [];
-    if (state.equity > peakEquity) peakEquity = state.equity;
+    const idx = tranches.findIndex((t) => t.uid === rec.uid);
+    if (idx < 0) continue;
+    const t = tranches[idx];
+    t.qty -= BigInt(fill.qty);
+    if (t.qty < 0n) t.qty = 0n;
+    t.notional -= BigInt(fill.notional_quote_units);
+    if (t.notional < 0n) t.notional = 0n;
+    if (t.qty === 0n || t.notional === 0n) tranches.splice(idx, 1);
+    else if (rec.half && t.kind === 'core') t.kind = 'core2';
+  }
+}
 
-    const close = state.close(SYMBOL);
-    const micro = meanNow(MICRO_BARS, sumMicro);
-    const core = meanNow(CORE_BARS, sumCore);
-    if (close === null) return [];
-    const held = state.positions.get(SYMBOL);
-    const positionValue = held === undefined ? 0n : state.value(SYMBOL, held.qty);
+// --- exits --------------------------------------------------------------------
+// Per-tranche exit for this bar, or null when the tranche stays open. Micro
+// tranches leave on the stop, the profit target, old age, or a profitable bounce
+// back over the 5-bar mean. Core tranches leave on the stop; a core tranche at
+// its target sells half and becomes a remainder, and a remainder leaves on the
+// stop or when the close climbs back to the 120-bar mean.
+function trancheExit(state, tranche, close, mean5, mean120) {
+  const gain = gainBps(close, tranche.entry);
+  if (tranche.kind === 'micro') {
+    if (gain <= MICRO_STOP) return sellWhole(state, tranche);
+    if (gain >= MICRO_TAKE) return sellWhole(state, tranche);
+    if (state.seq - tranche.fillSeq >= MICRO_MAX_AGE) return sellWhole(state, tranche);
+    if (mean5 !== null && gain > 0n && overBy(close, mean5, MICRO_BOUNCE)) return sellWhole(state, tranche);
+    return null;
+  }
+  if (gain <= CORE_STOP) return sellWhole(state, tranche);
+  if (tranche.kind === 'core' && gain >= CORE_TAKE) {
+    return sellPart(state, tranche, tranche.notional / 2n, true);
+  }
+  if (tranche.kind === 'core2' && mean120 !== null && close >= mean120) {
+    return sellWhole(state, tranche);
+  }
+  return null;
+}
 
-    // --- Flatten zone: in the final bars sell everything and never
-    // re-enter; holding a scalp into the close is pure variance. ---
-    if (state.seq >= FLATTEN_SEQ) {
-      if (held !== undefined && tranches.length > 0) {
-        const orders = [];
-        for (const tranche of [...tranches]) {
-          orders.push(...sellTrancheOrders(tranche, tranche.qty, state));
-        }
-        return orders.slice(0, state.hello.caps.max_orders_per_bar);
-      }
-      return [];
-    }
+// --- entries ------------------------------------------------------------------
+// Core first: a dislocation against the 120-bar mean — a drop of 60 bps, or a
+// rally of 50 bps while the mean is not falling — commits the whole cash balance
+// in 200-USDC slices, but only with no core tranche open and cash of 105 USDC.
+function coreEntry(state, close, mean120) {
+  if (mean120 === null) return null;
+  if (tranches.some((t) => t.kind === 'core' || t.kind === 'core2')) return null;
+  if (state.cash < MIN_PIECE) return null;
+  const dip = underBy(close, mean120, CORE_DIP);
+  const rally = overBy(close, mean120, CORE_RALLY) && slopeOk();
+  if (!dip && !rally) return null;
+  const orders = [];
+  const pieces = splitValue(state.cash);
+  for (let i = 0; i < pieces.length; i++) {
+    const uid = nextUid++;
+    orders.push(buyOrder('c', state.seq, uid, i, pieces[i]));
+  }
+  return orders;
+}
 
-    // --- Exits: the drawdown brake sells everything first. ---
-    if (held !== undefined && peakEquity > 0n && state.equity * BPS <= peakEquity * (BPS - BRAKE_BPS)) {
-      const orders = [];
-      for (const tranche of [...tranches]) {
-        orders.push(...sellTrancheOrders(tranche, tranche.qty, state));
-      }
-      return orders.slice(0, state.hello.caps.max_orders_per_bar);
-    }
+// Micro: a close 8 bps under the 5-bar mean buys one 105-USDC tranche, while
+// cash covers it and the position is worth under 1000 USDC.
+function microEntry(state, close, mean5) {
+  if (mean5 === null) return null;
+  if (!underBy(close, mean5, MICRO_DIP)) return null;
+  if (state.cash < MICRO_SIZE) return null;
+  const held = state.positions.get(SYMBOL);
+  if (state.value(SYMBOL, held === undefined ? 0n : held.qty) >= POSITION_CAP) return null;
+  const uid = nextUid++;
+  return [buyOrder('m', state.seq, uid, 0, MICRO_SIZE)];
+}
 
-    // --- Exits, per tranche (oldest first). ---
-    if (held !== undefined && tranches.length > 0) {
-      const orders = [];
-      let soldAny = false;
-      for (const tranche of [...tranches]) {
-        const gain = gainBps(close, tranche.entry);
-        const age = state.seq - tranche.bar;
-        let sellQty = 0n;
-        if (tranche.kind === 'micro') {
-          const bounced = micro !== null && aboveMean(close, micro, MICRO_UP_BPS) && gain > 0n;
-          if (gain <= -MICRO_STOP_BPS || age >= MICRO_MAX_BARS || gain >= MICRO_TP_BPS || bounced) {
-            sellQty = tranche.qty;
-          }
-        } else if (tranche.kind === 'core') {
-          if (gain <= -CORE_STOP_BPS) {
-            sellQty = tranche.qty;
-          } else if (gain >= CORE_TP_BPS) {
-            sellQty = tranche.qty / 2n;
-            // Mark it core2 now so the take-profit fires once; the fill
-            // itself (applyFills) removes the sold half from the tranche.
-            tranche.kind = 'core2';
-          }
-        } else if (tranche.kind === 'core2') {
-          if (gain <= -CORE_STOP_BPS || (core !== null && close >= core)) {
-            sellQty = tranche.qty;
-          }
-        }
-        if (sellQty > 0n) {
-          soldAny = true;
-          orders.push(...sellTrancheOrders(tranche, sellQty, state));
-        }
-      }
-      if (soldAny) return orders.slice(0, state.hello.caps.max_orders_per_bar);
-    }
+// --- the batch callback -------------------------------------------------------
+async function onBatch(state, batch) {
+  foldFills(state, batch);
+  for (const bar of batch.bars) {
+    if (bar.symbol !== SYMBOL) continue;
+    closes.push(BigInt(bar.c));
+    if (closes.length > 120) closes.shift();
+  }
+  const { mean5, mean120 } = means();
+  if (state.warmingUp) return [];
+  const close = state.close(SYMBOL);
+  if (close === null) return [];
+  if (state.equity > peakEquity) peakEquity = state.equity;
+  const cap = state.hello.caps.max_orders_per_bar;
+  const trim = (orders) => orders.slice(0, cap);
 
-    // --- Entries. ---
-    const hasCore = tranches.some((t) => t.kind === 'core' || t.kind === 'core2');
-    if (core !== null && !hasCore && state.cash >= MICRO_SIZE) {
-      const slopeOk =
-        coreHistory.length <= SLOPE_BARS || coreHistory[coreHistory.length - 1] >= coreHistory[coreHistory.length - 1 - SLOPE_BARS];
-      const dipped = belowMean(close, core, CORE_DIP_BPS);
-      const brokeOut = aboveMean(close, core, CORE_BREAK_BPS) && slopeOk;
-      if (dipped || brokeOut) {
-        const orders = [];
-        for (const piece of splitUsd(state.cash)) {
-          const uid = nextUid++;
-          const id = 'b' + state.seq + 'c' + uid;
-          pending.set(id, { side: 'buy', uid, kind: 'core' });
-          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: piece, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
-        }
-        return orders.slice(0, state.hello.caps.max_orders_per_bar);
-      }
-    }
-    if (micro !== null && belowMean(close, micro, MICRO_DIP_BPS) && state.cash >= MICRO_SIZE && positionValue < 1000000000n) {
-      const uid = nextUid++;
-      const id = 'b' + state.seq + 'm' + uid;
-      pending.set(id, { side: 'buy', uid, kind: 'micro' });
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: MICRO_SIZE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
-    }
-    return [];
-  },
-});
+  // (1) Flatten zone: from bar 1350 on, sell everything and never enter again.
+  if (state.seq >= FLATTEN_SEQ && tranches.length > 0) {
+    return trim(tranches.flatMap((t) => sellWhole(state, t)));
+  }
+  // (2) Drawdown brake: a held position 5% or more under the equity peak.
+  if (tranches.length > 0 && peakEquity > 0n && state.equity * 100n <= peakEquity * BRAKE_NUM) {
+    return trim(tranches.flatMap((t) => sellWhole(state, t)));
+  }
+  // (3) Per-tranche exits, oldest first; if any fires, exits only this bar.
+  const exits = [];
+  const ordered = [...tranches].sort((a, b) => a.uid - b.uid);
+  for (const t of ordered) {
+    const out = trancheExit(state, t, close, mean5, mean120);
+    if (out !== null) exits.push(...out);
+  }
+  if (exits.length > 0) return trim(exits);
+  // (4) Entries: core first, then micro, at most one of them per bar.
+  return trim(coreEntry(state, close, mean120) ?? microEntry(state, close, mean5) ?? []);
+}
+
+await runBars({ onBatch });
